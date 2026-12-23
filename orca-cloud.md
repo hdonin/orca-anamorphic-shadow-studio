@@ -1,4 +1,4 @@
-# Orca Anamorphic Shadow Studio v1.0.0
+# Orca Anamorphic Shadow Studio v1.1.0
 
 **100% Offline Anamorphic Shadow Frame & Tabletop Portrait Projector Studio for OrcaSlicer 2.5+** (by **@sevenlabs3d**)
 
@@ -11,3 +11,6 @@ Design and export watertight (`0 open edges`) anamorphic shadow projection frame
   - **1-Color Stencil Cutout + Auto-Bridges**: Automatic `shapely` structural bridges keep floating islands connected for single-extruder printing.
 - **Live Split View & Flexible Artwork**: Side-by-side **Live Wall Shadow Simulator** and **Interactive 3D Orbit Viewport**, 5 one-click presets, 6 built-in silhouettes, `PNG/JPG/SVG` image upload (threshold & invert), accented custom text, and 7 UI languages (`EN, PT, ES, DE, FR, ZH, JA`).
 - **Strictly Low-Risk & Offline**: `< 90 KB` single-file plugin, zero network calls, zero shell execution, `0 open edges` watertight `.3MF` & `.STL` export.
+
+## Support
+Free & open-source (MIT) — if this plugin saved you time, you can support future updates on [Ko-fi](https://ko-fi.com/sevenlabs3d) ☕

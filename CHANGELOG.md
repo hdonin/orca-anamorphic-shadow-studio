@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.0] - 2026-12-21
+- **Adaptive Auto Light/Dark Theme:** Added `@media (prefers-color-scheme: light)` styling to match OrcaSlicer's Light and Dark themes automatically.
+- **Zero-Popup Runtime Hardening:** Preloaded `copy`, `encodings.cp437`, and `xml.etree.ElementTree` at module startup for 0 runtime filesystem `open` audit hooks during `.3mf` generation.
+
+
 All notable changes to **Orca Anamorphic Shadow Studio** will be documented in this file.
 
 ## [1.0.0] - 2026-12-14

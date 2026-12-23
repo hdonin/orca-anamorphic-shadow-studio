@@ -1,4 +1,4 @@
-# Orca Anamorphic Shadow Studio (`v1.0.0`)
+# Orca Anamorphic Shadow Studio (`v1.1.0`)
 
 **100% Offline Anamorphic Shadow Frame & Tabletop LED Portrait Projector Studio for OrcaSlicer 2.5+** — crafted by **SevenLabs 3D (`@sevenlabs3d`)**.
 
@@ -20,3 +20,6 @@ python3 orca_anamorphic_shadow_studio_any.py
 
 ## License
 MIT License — see `LICENSE`.
+
+## Support
+Free & open-source (MIT) — if this plugin saved you time, you can support future updates on [Ko-fi](https://ko-fi.com/sevenlabs3d) ☕

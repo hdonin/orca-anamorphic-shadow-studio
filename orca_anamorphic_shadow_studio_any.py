@@ -5,10 +5,10 @@
 # name = "Orca Anamorphic Shadow Studio"
 # description = "100% offline Anamorphic Shadow Projection Box & Wall-Mounted Shadow Frame generator for OrcaSlicer 2.5+: exact ray-casted 4-wall shadow frames for TCG cards/photos, tabletop portrait/stencil projector boxes with Auto-Bridges or 2-color AMS Clear+Black slides, live Wall Shadow Simulator + 3D orbit viewport, Flat-Pack rectpack nesting, and 0 open edges."
 # author = "sevenlabs3d"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """
-Orca Anamorphic Shadow Studio — v1.0.0 (by sevenlabs3d)
+Orca Anamorphic Shadow Studio — v1.1.0 (by sevenlabs3d)
 
 100% Offline Optical Ray-Casting Shadow Box & Wall-Mounted Shadow Frame Engine
 for OrcaSlicer 2.5+. Supports Wall-Mounted Shadow Frames (TCG card / photo /
@@ -17,6 +17,9 @@ emblem with 4 ray-casted shadow walls) and Tabletop Anamorphic Projector Boxes
 with live Wall Shadow Simulator + 3D Orbit Viewport. Strictly Low-Risk.
 """
 import base64
+import copy as _copy  # noqa: F401
+import encodings.cp437 as _cp437  # noqa: F401
+import xml.etree.ElementTree as _ET  # noqa: F401
 import io
 import json
 import math
@@ -58,7 +61,7 @@ except ImportError:
     _nearest_points = None
     _unary_union = None
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_NAME = "Orca Anamorphic Shadow Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -201,6 +204,70 @@ def _decode_mask(mask_obj: Optional[Dict[str, Any]]) -> Any:
     return (body | wings | head | tail).astype(np.uint8)
 
 
+def _bridge_floating_islands_grid(grid: Any, sx: float, sy: float, bridge_w_mm: float = 1.6) -> Tuple[Any, int]:
+    """Connect any floating solid islands in a 2D binary grid to the main component using shortest bridges."""
+    g = (np.asarray(grid, dtype=np.uint8) > 0).astype(np.uint8).copy()
+    gh, gw = g.shape
+    if int(g.sum()) == 0:
+        return g, 0
+    visited = np.zeros((gh, gw), dtype=np.uint8)
+    comps: List[List[Tuple[int, int]]] = []
+    for r in range(gh):
+        for c in range(gw):
+            if g[r, c] and not visited[r, c]:
+                stack = [(r, c)]
+                visited[r, c] = 1
+                comp: List[Tuple[int, int]] = []
+                while stack:
+                    cr, cc = stack.pop()
+                    comp.append((cr, cc))
+                    if cr > 0 and g[cr - 1, cc] and not visited[cr - 1, cc]:
+                        visited[cr - 1, cc] = 1; stack.append((cr - 1, cc))
+                    if cr + 1 < gh and g[cr + 1, cc] and not visited[cr + 1, cc]:
+                        visited[cr + 1, cc] = 1; stack.append((cr + 1, cc))
+                    if cc > 0 and g[cr, cc - 1] and not visited[cr, cc - 1]:
+                        visited[cr, cc - 1] = 1; stack.append((cr, cc - 1))
+                    if cc + 1 < gw and g[cr, cc + 1] and not visited[cr, cc + 1]:
+                        visited[cr, cc + 1] = 1; stack.append((cr, cc + 1))
+                comps.append(comp)
+    if len(comps) <= 1:
+        return g, 0
+    # Anchor component: prefer component touching border/bottom, else largest
+    def _comp_key(comp: List[Tuple[int, int]]) -> Tuple[int, int]:
+        touches_edge = 1 if any(r == 0 or r == gh - 1 or c == 0 or c == gw - 1 for r, c in comp) else 0
+        return (touches_edge, len(comp))
+    comps.sort(key=_comp_key, reverse=True)
+    main_pts = np.asarray(comps[0], dtype=np.float32)
+    rad_r = max(1, int(round((bridge_w_mm * 0.5) / max(0.1, sy))))
+    rad_c = max(1, int(round((bridge_w_mm * 0.5) / max(0.1, sx))))
+    bridges = 0
+    for comp in comps[1:]:
+        if len(comp) < 2:
+            continue
+        isl_pts = np.asarray(comp, dtype=np.float32)
+        # Subsample large sets for fast nearest-pixel search
+        m_sub = main_pts[::max(1, len(main_pts) // 320)]
+        i_sub = isl_pts[::max(1, len(isl_pts) // 160)]
+        dr = (m_sub[:, 0:1] - i_sub[None, :, 0]) * sy
+        dc = (m_sub[:, 1:2] - i_sub[None, :, 1]) * sx
+        dist2 = dr * dr + dc * dc
+        idx = int(np.argmin(dist2))
+        mi, ii = divmod(idx, len(i_sub))
+        r0, c0 = float(m_sub[mi, 0]), float(m_sub[mi, 1])
+        r1, c1 = float(i_sub[ii, 0]), float(i_sub[ii, 1])
+        steps = max(4, int(math.hypot(r1 - r0, c1 - c0) * 2.0) + 1)
+        for s in range(steps + 1):
+            t = s / float(steps)
+            rr = int(round(r0 + (r1 - r0) * t))
+            cc = int(round(c0 + (c1 - c0) * t))
+            r_lo, r_hi = max(0, rr - rad_r), min(gh, rr + rad_r + 1)
+            c_lo, c_hi = max(0, cc - rad_c), min(gw, cc + rad_c + 1)
+            g[r_lo:r_hi, c_lo:c_hi] = 1
+        main_pts = np.concatenate([main_pts, isl_pts], axis=0)
+        bridges += 1
+    return g, bridges
+
+
 def _sample_wall_grid(
     wall_mask: Any,
     wall_w_mm: float,
@@ -217,29 +284,45 @@ def _sample_wall_grid(
     if int(grid.sum()) == 0:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), 0
 
-    # High-precision path: contourpy + shapely (with Y-flip winding fix & optional auto-bridges!) + manifold3d
+    sx = wall_w_mm / float(gw)
+    sy = wall_h_mm / float(gh)
+    # Universal 2D grid Auto-Bridges: guarantees 1 single connected component in BOTH manifold3d and NumPy fallback!
+    if auto_bridges:
+        grid, bridges_added = _bridge_floating_islands_grid(grid, sx, sy, bridge_w_mm)
+
+    # High-precision path: contourpy + shapely (with MOVETO ring splitting + Y-flip winding fix!) + manifold3d
     if _contourpy is not None and _m3d is not None:
         try:
             pad = np.pad(grid, 1, mode="constant", constant_values=0)
             ph, pw = pad.shape
-            sx = wall_w_mm / float(gw)
-            sy = wall_h_mm / float(gh)
             cg = _contourpy.contour_generator(z=pad.astype(np.float64), fill_type="OuterCode")
             filled = cg.filled(0.5, 1.5)
             polys_raw = filled[0] if isinstance(filled, tuple) else filled
+            codes_raw = filled[1] if (isinstance(filled, tuple) and len(filled) > 1) else [None] * len(polys_raw)
             cs_rings: List[List[Tuple[float, float]]] = []
-            for poly_pts in polys_raw:
+            for poly_pts, poly_codes in zip(polys_raw, codes_raw):
                 if len(poly_pts) < 3:
                     continue
-                pts_mm: List[Tuple[float, float]] = []
-                for px, py in poly_pts:
-                    mx = -wall_w_mm * 0.5 + (float(px) - 1.0) * sx
-                    # Flip Y (row 0 -> top = wall_h_mm, row gh -> bottom = 0) -> MUST reverse winding!
-                    my = max(0.0, (float(ph - 1) - float(py) - 1.0) * sy)
-                    pts_mm.append((mx, my))
-                pts_mm.reverse()
-                if abs(_signed_area_2d(pts_mm)) > 1e-4:
-                    cs_rings.append(pts_mm)
+                # Split OuterCode concatenated outer+hole rings at every MOVETO (code == 1)
+                if poly_codes is not None and len(poly_codes) == len(poly_pts):
+                    starts = [idx for idx, cd in enumerate(poly_codes) if int(cd) == 1]
+                    if not starts:
+                        starts = [0]
+                    sub_rings = [poly_pts[starts[k]:(starts[k + 1] if k + 1 < len(starts) else len(poly_pts))] for k in range(len(starts))]
+                else:
+                    sub_rings = [poly_pts]
+                for ring_pts in sub_rings:
+                    if len(ring_pts) < 3:
+                        continue
+                    pts_mm: List[Tuple[float, float]] = []
+                    for px, py in ring_pts:
+                        mx = -wall_w_mm * 0.5 + (float(px) - 1.0) * sx
+                        # Flip Y (row 0 -> top = wall_h_mm, row gh -> bottom = 0) -> MUST reverse winding!
+                        my = max(0.0, (float(ph - 1) - float(py) - 1.0) * sy)
+                        pts_mm.append((mx, my))
+                    pts_mm.reverse()
+                    if abs(_signed_area_2d(pts_mm)) > 1e-4:
+                        cs_rings.append(pts_mm)
 
             if cs_rings and _ShapelyPoly is not None:
                 outers = [r for r in cs_rings if _signed_area_2d(r) > 0]
@@ -290,7 +373,11 @@ def _sample_wall_grid(
                         cs_rings = clean_rings
 
             if cs_rings:
-                cs = _m3d.CrossSection(cs_rings)
+                _fr_eo = getattr(getattr(_m3d, "FillRule", None), "EvenOdd", None)
+                cs = _m3d.CrossSection(cs_rings, _fr_eo) if _fr_eo is not None else _m3d.CrossSection(cs_rings)
+                if cs.is_empty():
+                    _ccw = [list(reversed(r)) if _signed_area_2d(r) < 0 else r for r in cs_rings]
+                    cs = _m3d.CrossSection(_ccw)
                 m = _m3d.Manifold.extrude(cs, float(z_thick))
                 mesh = m.to_mesh()
                 v = np.asarray(mesh.vert_properties[:, :3], dtype=np.float32)
@@ -448,16 +535,20 @@ class AnamorphicShadowEngine:
         back_mb.add_box(-hw, -hh, back_t, hw, -hh + wall_t + lip, back_t + 2.4)
 
         if led_arm:
-            # Sleek Ø7.6mm (5mm LED bore) support-free post + low-profile bottom wire channel
+            # Optically recessed Ø7.3mm (5mm LED press-fit bore) post: stops below led_z so its shadow stays 100% inside backplate!
             arm_w = 3.4
             back_mb.add_box(-arm_w * 0.5, -hh, back_t, arm_w * 0.5, 0.0, back_t + 2.4)
-            back_mb.add_ring_prism(circle_ring(0, 0, 3.85, 28), circle_ring(0, 0, 2.65, 28), back_t + 2.4, led_z)
+            post_r_out = 3.65
+            opt_recess = max(7.0, (post_r_out * led_z) / max(12.0, min(hw, hh) * 0.82))
+            post_top = max(back_t + 6.0, led_z - opt_recess)
+            back_mb.add_ring_prism(circle_ring(0, 0, post_r_out, 28), circle_ring(0, 0, 2.60, 28), back_t + 2.4, post_top)
 
+        side_span = (frame_h - 2.0 * wall_t) if flat_pack else frame_h
         wall_specs = [
             ("Wall_Top", "top", frame_w),
             ("Wall_Bottom", "bottom", frame_w),
-            ("Wall_Left", "left", frame_h),
-            ("Wall_Right", "right", frame_h),
+            ("Wall_Left", "left", side_span),
+            ("Wall_Right", "right", side_span),
         ]
 
         assemblies: List[Dict[str, Any]] = []
@@ -511,7 +602,7 @@ class AnamorphicShadowEngine:
         box_h = max(45.0, min(160.0, float(spec.get("frame_h", 75.0))))
         box_d = max(35.0, min(120.0, float(spec.get("box_depth", 58.0))))
         wall_t = max(1.8, min(4.0, float(spec.get("wall_mm", 2.4))))
-        tilt_deg = max(0.0, min(55.0, float(spec.get("tilt_deg", 24.0))))
+        tilt_deg = max(0.0, min(55.0, float(spec.get("tilt_deg", 0.0))))
         mask_mode = str(spec.get("mask_mode", "ams_clear"))  # "stencil" or "ams_clear"
         led_type = str(spec.get("led_type", "led_5mm"))
         auto_br = bool(spec.get("auto_bridges", True))
@@ -529,9 +620,10 @@ class AnamorphicShadowEngine:
         house_mb.add_box(-hw, -hd, 3.0, -hw + wall_t, hd, box_h)
         house_mb.add_box(hw - wall_t, -hd, 3.0, hw, hd, box_h)
         house_mb.add_box(-hw, -hd, 3.0, hw, -hd + wall_t, box_h)
-        house_mb.add_box(-hw, hd - wall_t, 3.0, hw, hd, min(box_h * 0.35, 18.0))
-        # Slide-in guide rails near front face (y = hd - wall_t - 4.0)
-        rail_y = hd - wall_t - 4.2
+        # Low 3.2mm front retention lip (matches slide's bottom border so 0% of the artwork is ever cropped!)
+        house_mb.add_box(-hw, hd - wall_t, 3.0, hw, hd, 6.2)
+        # Snug 2.4mm slide-in guide rails near front face (clean slip-fit for 1.4mm AMS Clear & 1.8mm Stencil slides)
+        rail_y = hd - wall_t - 2.4
         house_mb.add_box(-hw + wall_t, rail_y - 2.0, 3.0, -hw + wall_t + 3.2, rail_y, box_h)
         house_mb.add_box(hw - wall_t - 3.2, rail_y - 2.0, 3.0, hw - wall_t, rail_y, box_h)
         # LED Holder Cradle near rear wall (y = -hd + 14)
@@ -774,15 +866,53 @@ class AnamorphicShadowEngine:
             return color_map[c]
 
         obj_blocks: List[str] = []
+        # Compute live build-plate center when OrcaSlicer preset_bundle is available
+        bed_cx, bed_cy = 110.0, 110.0
+        has_live_bundle = False
+        try:
+            if orca and hasattr(orca, "host") and hasattr(orca.host, "preset_bundle"):
+                _b = orca.host.preset_bundle()
+                if _b is not None:
+                    has_live_bundle = True
+                    _pa = _b.full_config_value("printable_area")
+                    if isinstance(_pa, (list, tuple)) and _pa:
+                        _xs, _ys = [], []
+                        for _pt in _pa:
+                            _s = str(_pt).strip()
+                            if "x" in _s:
+                                _a, _b2 = _s.split("x", 1)
+                                _xs.append(float(_a)); _ys.append(float(_b2))
+                        if _xs and _ys:
+                            bed_cx = 0.5 * (min(_xs) + max(_xs))
+                            bed_cy = 0.5 * (min(_ys) + max(_ys))
+        except Exception:
+            pass
+
+        # Compute overall XY center of all assemblies so centering on bed keeps relative spacing exact
+        all_min_x, all_max_x, all_min_y, all_max_y = 1e9, -1e9, 1e9, -1e9
+        for asm in assemblies:
+            atx, aty = float(asm.get("tx", 0.0)), float(asm.get("ty", 0.0))
+            for _, _, v_in, t_in in asm.get("parts") or []:
+                va = np.asarray(v_in, dtype=np.float32)
+                if len(va) > 0 and len(t_in) > 0:
+                    all_min_x = min(all_min_x, float(va[:, 0].min()) + atx)
+                    all_max_x = max(all_max_x, float(va[:, 0].max()) + atx)
+                    all_min_y = min(all_min_y, float(va[:, 1].min()) + aty)
+                    all_max_y = max(all_max_y, float(va[:, 1].max()) + aty)
+        off_x = (bed_cx - 0.5 * (all_min_x + all_max_x)) if (has_live_bundle and all_max_x > all_min_x) else 0.0
+        off_y = (bed_cy - 0.5 * (all_min_y + all_max_y)) if (has_live_bundle and all_max_y > all_min_y) else 0.0
+
         build_items: List[str] = []
+        ms_objects: List[str] = []
         next_oid = 2
 
         for asm in assemblies:
             parts = asm.get("parts") or []
-            tx = float(asm.get("tx", 0.0))
-            ty = float(asm.get("ty", 0.0))
+            tx = float(asm.get("tx", 0.0)) + off_x
+            ty = float(asm.get("ty", 0.0)) + off_y
             asm_name = str(asm.get("name", title)).replace('"', "_").replace("<", "_").replace(">", "_").replace("&", "_")
             comp_ids: List[int] = []
+            comp_meta: List[Tuple[int, str, int]] = []
             for pname, color, v_in, t_in in parts:
                 v = np.asarray(v_in, dtype=np.float32)
                 t = np.asarray(t_in, dtype=np.int32)
@@ -800,12 +930,23 @@ class AnamorphicShadowEngine:
                     f'    </object>'
                 )
                 comp_ids.append(oid)
+                comp_meta.append((oid, safe_p, pidx + 1))
 
             if not comp_ids:
                 continue
             tf = f' transform="1 0 0 0 1 0 0 0 1 {tx:.4f} {ty:.4f} 0.0000"'
             if len(comp_ids) == 1:
-                build_items.append(f'    <item objectid="{comp_ids[0]}"{tf} />')
+                oid0, nm0, ex0 = comp_meta[0]
+                build_items.append(f'    <item objectid="{oid0}"{tf} />')
+                ms_objects.append(
+                    f'  <object id="{oid0}">\n'
+                    f'    <metadata key="name" value="{nm0}"/>\n'
+                    f'    <metadata key="extruder" value="{ex0}"/>\n'
+                    f'    <part id="{oid0}" subtype="normal_part">\n'
+                    f'      <metadata key="name" value="{nm0}"/>\n'
+                    f'      <metadata key="extruder" value="{ex0}"/>\n'
+                    f'    </part>\n  </object>'
+                )
             else:
                 asm_oid = next_oid
                 next_oid += 1
@@ -816,23 +957,102 @@ class AnamorphicShadowEngine:
                     f'    </object>'
                 )
                 build_items.append(f'    <item objectid="{asm_oid}"{tf} />')
+                p_xml = "\n".join(
+                    f'    <part id="{cid}" subtype="normal_part">\n'
+                    f'      <metadata key="name" value="{cnm}"/>\n'
+                    f'      <metadata key="extruder" value="{cex}"/>\n'
+                    f'    </part>' for cid, cnm, cex in comp_meta
+                )
+                ms_objects.append(
+                    f'  <object id="{asm_oid}">\n'
+                    f'    <metadata key="name" value="{asm_name}"/>\n'
+                    f'{p_xml}\n  </object>'
+                )
 
         if not color_list:
             color_list.append("#EF4444FF")
         c_xml = "\n".join(f'      <m:color color="{c}" />' for c in color_list)
+        pal_hex = [c[:7] for c in color_list]
+        proj_cfg = None
+        if has_live_bundle:
+            try:
+                bundle = orca.host.preset_bundle()
+                if bundle is not None:
+                    n_col = max(1, len(pal_hex))
+                    fil_names = list(bundle.current_filament_preset_names() or [])
+                    orig_fil_n = len(fil_names)
+                    target_n = max(orig_fil_n, n_col)
+                    _PFX = (
+                        "filament_", "hot_plate_", "cool_plate_", "eng_plate_", "textured_plate_",
+                        "nozzle_temperature", "fan_", "overhang_fan_", "close_fan_", "full_fan_",
+                        "slow_down_", "reduce_fan_", "additional_cooling_", "pressure_advance",
+                        "enable_pressure_advance", "activate_air_filtration", "during_print_exhaust_",
+                        "complete_print_exhaust_", "chamber_temperature", "default_filament_",
+                        "compatible_printers", "supertack_plate_",
+                    )
+                    _EX = ("temperature_vitrification", "required_nozzle_HRC")
+                    def _is_pf(k: str) -> bool: return k.startswith(_PFX) or k in _EX
+                    def _pad_sv(s: str, cn: int, wn: int) -> str:
+                        if wn <= cn or cn <= 0: return s
+                        for sep in (";", ","):
+                            ps = s.split(sep)
+                            if len(ps) == cn: return sep.join(ps + [ps[-1]] * (wn - cn))
+                        return s
+                    cfg: Dict[str, Any] = {}
+                    for k in (bundle.full_config_keys() or []):
+                        try: v = bundle.full_config_value(k)
+                        except Exception: continue
+                        if v is None: continue
+                        if isinstance(v, (list, tuple)):
+                            lst = [str(x) for x in v]
+                            if orig_fil_n > 0 and len(lst) == orig_fil_n and _is_pf(k):
+                                lst = lst + [lst[-1]] * max(0, target_n - len(lst))
+                            cfg[k] = lst
+                        elif isinstance(v, bool):
+                            cfg[k] = "1" if v else "0"
+                        else:
+                            sv = str(v)
+                            if target_n > orig_fil_n > 0 and _is_pf(k):
+                                sv = _pad_sv(sv, orig_fil_n, target_n)
+                            cfg[k] = sv
+                    ex_cols = cfg.get("filament_colour")
+                    final_cols = list(ex_cols[:target_n]) if (isinstance(ex_cols, list) and len(ex_cols) >= target_n) else [pal_hex[i % n_col] for i in range(target_n)]
+                    for idx, hx in enumerate(pal_hex):
+                        final_cols[idx] = hx
+                    cfg["filament_colour"] = final_cols
+                    if fil_names:
+                        cfg["filament_settings_id"] = (list(fil_names) + [fil_names[-1]] * max(0, target_n - len(fil_names)))[:target_n]
+                    try:
+                        prn = bundle.current_printer_preset()
+                        if prn and getattr(prn, "name", ""): cfg["printer_settings_id"] = str(prn.name)
+                    except Exception: pass
+                    try:
+                        proc = bundle.current_process_preset()
+                        if proc and getattr(proc, "name", ""): cfg["print_settings_id"] = str(proc.name)
+                    except Exception: pass
+                    if "filament_multi_colour" in cfg:
+                        cfg["filament_multi_colour"] = ";".join(final_cols)
+                    proj_cfg = json.dumps(cfg, indent=4, ensure_ascii=False)
+            except Exception:
+                proj_cfg = None
+
         model_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
             '  <resources>\n    <m:colorgroup id="1">\n' + c_xml + '\n    </m:colorgroup>\n'
             + "\n".join(obj_blocks) + '\n  </resources>\n  <build>\n' + "\n".join(build_items) + '\n  </build>\n</model>\n'
         )
-        ct_xml = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>'
+        ms_xml = '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n' + "\n".join(ms_objects) + '\n</config>\n'
+        ct_xml = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="config" ContentType="text/xml"/></Types>'
         rels_xml = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", ct_xml)
             zf.writestr("_rels/.rels", rels_xml)
             zf.writestr("3D/3dmodel.model", model_xml)
+            zf.writestr("Metadata/model_settings.config", ms_xml)
+            if proj_cfg:
+                zf.writestr("Metadata/project_settings.config", proj_cfg)
         return buf.getvalue()
 
     @staticmethod
@@ -873,11 +1093,14 @@ class AnamorphicShadowEngine:
 # =============================================================================
 def detect_host_lang() -> str:
     try:
-        if orca and hasattr(orca, "get_language"):
+        lg = ""
+        if orca and hasattr(orca, "host") and hasattr(orca.host, "app_language"):
+            lg = str(orca.host.app_language() or "").lower()
+        elif orca and hasattr(orca, "get_language"):
             lg = str(orca.get_language() or "").lower()
-            for code in ("pt", "es", "de", "fr", "zh", "ja"):
-                if lg.startswith(code):
-                    return code
+        for code in ("pt", "es", "de", "fr", "zh", "ja"):
+            if lg.startswith(code):
+                return code
     except Exception:
         pass
     return "en"
@@ -982,6 +1205,33 @@ input[type=color]{width:100%;height:26px;border:1px solid #2e4266;border-radius:
 .toast{position:fixed;bottom:56px;left:50%;transform:translateX(-50%);background:#052e16;border:1.5px solid #22c55e;color:#dcfce7;padding:9px 16px;border-radius:10px;font-size:12px;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,0.55);z-index:99;display:none;max-width:90vw;}
 .toast.err{background:#450a0a;border-color:#ef4444;color:#fecaca;}
 .tip{font-size:10.5px;color:#cbd5e1;background:#0c162b;border:1px solid #25385c;border-radius:6px;padding:6px 8px;line-height:1.35;}
+@media(prefers-color-scheme:light){
+  :root:not([data-theme="dark"]){color-scheme:light;--bg:#f8fafc;--panel:#ffffff;--card:#f1f5f9;--border:#cbd5e1;--fg:#0f172a;--muted:#475569;}
+  html:not([data-theme="dark"]) .topbar,html:not([data-theme="dark"]) .footer,html:not([data-theme="dark"]) .hud{background:#ffffff !important;color:#0f172a !important;border-color:#cbd5e1 !important;}
+  html:not([data-theme="dark"]) .brand h1{color:#0f172a !important;}
+  html:not([data-theme="dark"]) .recipes{background:#f1f5f9 !important;border-color:#cbd5e1 !important;}
+  html:not([data-theme="dark"]) .chip,html:not([data-theme="dark"]) .vbtn,html:not([data-theme="dark"]) .btn-sec,html:not([data-theme="dark"]) .pill{background:#ffffff !important;color:#1e293b !important;border-color:#cbd5e1 !important;}
+  html:not([data-theme="dark"]) .chip:hover,html:not([data-theme="dark"]) .chip.active,html:not([data-theme="dark"]) .vbtn:hover,html:not([data-theme="dark"]) .vbtn.active{background:#ea580c !important;border-color:#c2410c !important;color:#ffffff !important;}
+  html:not([data-theme="dark"]) .pill.ok{background:#dcfce7 !important;border-color:#4ade80 !important;color:#166534 !important;}
+  html:not([data-theme="dark"]) .vp-bar{background:#f1f5f9 !important;border-color:#cbd5e1 !important;}
+  html:not([data-theme="dark"]) .tip{background:#f1f5f9 !important;color:#334155 !important;border-color:#cbd5e1 !important;}
+  html:not([data-theme="dark"]) input[type=number],html:not([data-theme="dark"]) input[type=text],html:not([data-theme="dark"]) select,html:not([data-theme="dark"]) select option{background:#ffffff !important;color:#0f172a !important;border-color:#cbd5e1 !important;}
+}
+:root[data-theme="light"]{color-scheme:light;--bg:#f8fafc;--panel:#ffffff;--card:#f1f5f9;--border:#cbd5e1;--fg:#0f172a;--muted:#475569;}
+html[data-theme="light"] .topbar,html[data-theme="light"] .footer,html[data-theme="light"] .hud{background:#ffffff !important;color:#0f172a !important;border-color:#cbd5e1 !important;}
+html[data-theme="light"] .brand h1{color:#0f172a !important;}
+html[data-theme="light"] .recipes{background:#f1f5f9 !important;border-color:#cbd5e1 !important;}
+html[data-theme="light"] .chip,html[data-theme="light"] .vbtn,html[data-theme="light"] .btn-sec,html[data-theme="light"] .pill{background:#ffffff !important;color:#1e293b !important;border-color:#cbd5e1 !important;}
+html[data-theme="light"] .chip:hover,html[data-theme="light"] .chip.active,html[data-theme="light"] .vbtn:hover,html[data-theme="light"] .vbtn.active{background:#ea580c !important;border-color:#c2410c !important;color:#ffffff !important;}
+html[data-theme="light"] .pill.ok{background:#dcfce7 !important;border-color:#4ade80 !important;color:#166534 !important;}
+html[data-theme="light"] .vp-bar{background:#f1f5f9 !important;border-color:#cbd5e1 !important;}
+html[data-theme="light"] .tip{background:#f1f5f9 !important;color:#334155 !important;border-color:#cbd5e1 !important;}
+html[data-theme="light"] input[type=number],html[data-theme="light"] input[type=text],html[data-theme="light"] select,html[data-theme="light"] select option{background:#ffffff !important;color:#0f172a !important;border-color:#cbd5e1 !important;}
+html[data-theme="dark"],html[data-theme="dark"] body{background:#080d18 !important;color:#e2e8f0 !important;}
+html[data-theme="dark"] .topbar,html[data-theme="dark"] .footer{background:#0c1426 !important;color:#e2e8f0 !important;border-color:#243554 !important;}
+html[data-theme="dark"] .inspector{background:#0f172a !important;color:#e2e8f0 !important;}
+html[data-theme="dark"] .card{background:#142038 !important;border-color:#243554 !important;}
+html[data-theme="dark"] select,html[data-theme="dark"] select option,html[data-theme="dark"] input[type=number],html[data-theme="dark"] input[type=text]{background:#0b1324 !important;color:#f1f5f9 !important;border-color:#2e4266 !important;}
 </style></head><body>
 <div class="app">
   <div class="topbar">
@@ -993,6 +1243,7 @@ input[type=color]{width:100%;height:26px;border:1px solid #2e4266;border-radius:
       <select id="matSel" style="width:auto;padding:3px 7px;font-size:11px;">
         <option value="PLA">PLA</option><option value="PETG">PETG</option><option value="ABS">ABS</option>
       </select>
+      <button type="button" id="btnThemeAnam" class="vbtn" title="Theme: Auto / Light / Dark" style="padding:3px 8px;">◐</button>
       <select id="langSel" style="width:auto;padding:3px 7px;font-size:11px;">
         <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
         <option value="de">DE</option><option value="fr">FR</option><option value="zh">ZH</option><option value="ja">JA</option>
@@ -1488,7 +1739,7 @@ function currentSpec(){
     flat_pack: document.getElementById("flatPackSel").value === "1",
     mask_mode: document.getElementById("maskModeSel").value,
     led_type: document.getElementById("ledTypeSel").value,
-    tilt_deg: parseFloat(document.getElementById("inTilt").value) || 24,
+    tilt_deg: (() => { const v = parseFloat(document.getElementById("inTilt").value); return Number.isFinite(v) ? v : 0; })(),
     wall_mm: parseFloat(document.getElementById("inWall").value) || 2.4,
     bridge_mm: parseFloat(document.getElementById("inBridge").value) || 1.6,
     support_free_walls: document.getElementById("chkSupportFree").checked,
@@ -1643,6 +1894,31 @@ const ls = document.getElementById("langSel");
 ls.value = "__INIT_LANG__"; applyLang(ls.value);
 ls.onchange = () => applyLang(ls.value);
 schedulePreview();
+
+(function(){
+  const btn = document.getElementById("btnThemeAnam");
+  if (!btn) return;
+  const apply = (mode) => {
+    if (mode === "light" || mode === "dark") {
+      document.documentElement.setAttribute("data-theme", mode);
+      btn.textContent = mode === "dark" ? "☾" : "☀";
+      btn.title = "Theme: " + mode;
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+      btn.textContent = "◐";
+      btn.title = "Theme: Auto";
+    }
+    try { localStorage.setItem("orca_anam_theme", mode || "auto"); } catch (_) {}
+  };
+  let saved = "auto";
+  try { saved = localStorage.getItem("orca_anam_theme") || "auto"; } catch (_) {}
+  apply(saved);
+  btn.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "auto";
+    apply(cur === "auto" ? "dark" : (cur === "dark" ? "light" : "auto"));
+  });
+})();
+
 </script></body></html>"""
 
 
