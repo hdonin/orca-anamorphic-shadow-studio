@@ -23,7 +23,7 @@ jobs:
           python-version: "3.12"
       - name: Run plugin self-test
         run: |
-          python -m pip install --upgrade pip numpy rectpack shapely pillow contourpy
+          python -m pip install --upgrade pip numpy shapely pillow contourpy
           python -m py_compile "$PLUGIN_FILE"
           python "$PLUGIN_FILE"
       - name: Pre-publish CI Guards (<990 KB, Low-Risk & Node JS Check)
