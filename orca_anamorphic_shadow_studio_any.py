@@ -1,14 +1,14 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "rectpack", "manifold3d", "contourpy", "shapely"]
+# dependencies = ["numpy", "manifold3d<4", "contourpy", "shapely"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Anamorphic Shadow Studio"
-# description = "100% offline Anamorphic Shadow Projection Box & Wall-Mounted Shadow Frame generator for OrcaSlicer 2.5+: exact ray-casted 4-wall shadow frames for TCG cards/photos, tabletop portrait/stencil projector boxes with Auto-Bridges or 2-color AMS Clear+Black slides, live Wall Shadow Simulator + 3D orbit viewport, Flat-Pack rectpack nesting, and 0 open edges."
+# description = "100% offline Anamorphic Shadow Projection Box & Wall-Mounted Shadow Frame generator for OrcaSlicer 2.5+: exact ray-casted 4-wall shadow frames for TCG cards/photos, tabletop portrait/stencil projector boxes with Auto-Bridges or 2-color AMS Clear+Black slides, live Wall Shadow Simulator + 3D orbit viewport, Flat-Pack MaxRects nesting, and 0 open edges."
 # author = "sevenlabs3d"
-# version = "1.1.0"
+# version = "1.1.1"
 # ///
 """
-Orca Anamorphic Shadow Studio — v1.1.0 (by sevenlabs3d)
+Orca Anamorphic Shadow Studio — v1.1.1 (by sevenlabs3d)
 
 100% Offline Optical Ray-Casting Shadow Box & Wall-Mounted Shadow Frame Engine
 for OrcaSlicer 2.5+. Supports Wall-Mounted Shadow Frames (TCG card / photo /
@@ -35,10 +35,123 @@ except ImportError:
 
 import numpy as np
 
-try:
-    from rectpack import newPacker as _new_packer
-except ImportError:
-    _new_packer = None
+
+class _MaxRectsRect:
+    __slots__ = ("x", "y", "width", "height", "rid")
+    def __init__(self, x: float, y: float, width: float, height: float, rid: Any = None) -> None:
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rid = rid
+
+
+class _MaxRectsBin:
+    """Pure-Python MaxRects-BSSF 2D bin packer (zero external deps)."""
+    def __init__(self, width: float, height: float, rotation: bool = True) -> None:
+        self.width = float(width)
+        self.height = float(height)
+        self.rotation = bool(rotation)
+        self.free_rects: List[Tuple[float, float, float, float]] = [(0.0, 0.0, self.width, self.height)]
+        self.used_rects: List[_MaxRectsRect] = []
+
+    def _find_pos(self, rw: float, rh: float) -> Optional[Tuple[float, float, float, float, float, float]]:
+        best = None
+        best_short = float("inf")
+        best_long = float("inf")
+        for fx, fy, fw, fh in self.free_rects:
+            if rw <= fw + 1e-6 and rh <= fh + 1e-6:
+                ss = min(abs(fw - rw), abs(fh - rh))
+                ls = max(abs(fw - rw), abs(fh - rh))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rw, rh, ss, ls)
+            if self.rotation and abs(rw - rh) > 1e-6 and rh <= fw + 1e-6 and rw <= fh + 1e-6:
+                ss = min(abs(fw - rh), abs(fh - rw))
+                ls = max(abs(fw - rh), abs(fh - rw))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rh, rw, ss, ls)
+        return best
+
+    def insert(self, rw: float, rh: float, rid: Any = None) -> bool:
+        pos = self._find_pos(float(rw), float(rh))
+        if pos is None:
+            return False
+        px, py, pw, ph, _, _ = pos
+        self.used_rects.append(_MaxRectsRect(px, py, pw, ph, rid))
+        new_free: List[Tuple[float, float, float, float]] = []
+        for fx, fy, fw, fh in self.free_rects:
+            if px >= fx + fw - 1e-6 or px + pw <= fx + 1e-6 or py >= fy + fh - 1e-6 or py + ph <= fy + 1e-6:
+                new_free.append((fx, fy, fw, fh))
+                continue
+            if px > fx + 1e-6:
+                new_free.append((fx, fy, px - fx, fh))
+            if px + pw < fx + fw - 1e-6:
+                new_free.append((px + pw, fy, (fx + fw) - (px + pw), fh))
+            if py > fy + 1e-6:
+                new_free.append((fx, fy, fw, py - fy))
+            if py + ph < fy + fh - 1e-6:
+                new_free.append((fx, py + ph, fw, (fy + fh) - (py + ph)))
+        pruned: List[Tuple[float, float, float, float]] = []
+        for i, a in enumerate(new_free):
+            ax, ay, aw, ah = a
+            if aw <= 1e-6 or ah <= 1e-6:
+                continue
+            contained = False
+            for j, b in enumerate(new_free):
+                if i == j:
+                    continue
+                bx, by, bw, bh = b
+                if ax >= bx - 1e-6 and ay >= by - 1e-6 and ax + aw <= bx + bw + 1e-6 and ay + ah <= by + bh + 1e-6:
+                    if not (abs(ax - bx) <= 1e-6 and abs(ay - by) <= 1e-6 and abs(aw - bw) <= 1e-6 and abs(ah - bh) <= 1e-6 and i < j):
+                        contained = True
+                        break
+            if not contained:
+                pruned.append(a)
+        self.free_rects = pruned
+        return True
+
+    def __iter__(self):
+        return iter(self.used_rects)
+
+
+class _MaxRectsPacker:
+    """Built-in pure-Python MaxRects-BSSF 2D plate nesting engine."""
+    def __init__(self, rotation: bool = True) -> None:
+        self._rotation = bool(rotation)
+        self._rects: List[Tuple[float, float, Any]] = []
+        self._bins: List[_MaxRectsBin] = []
+
+    def add_rect(self, width: float, height: float, rid: Any = None) -> None:
+        self._rects.append((float(width), float(height), rid))
+
+    def add_bin(self, width: float, height: float, count: int = 1) -> None:
+        for _ in range(max(1, int(count))):
+            self._bins.append(_MaxRectsBin(float(width), float(height), rotation=self._rotation))
+
+    def pack(self) -> None:
+        ordered = sorted(self._rects, key=lambda r: max(r[0], r[1]) * min(r[0], r[1]), reverse=True)
+        for rw, rh, rid in ordered:
+            for abin in self._bins:
+                if abin.insert(rw, rh, rid):
+                    break
+
+    def rect_list(self) -> List[Tuple[int, float, float, float, float, Any]]:
+        out: List[Tuple[int, float, float, float, float, Any]] = []
+        for b_idx, abin in enumerate(self._bins):
+            for r in abin.used_rects:
+                out.append((b_idx, r.x, r.y, r.width, r.height, r.rid))
+        return out
+
+    def __iter__(self):
+        return iter([b for b in self._bins if b.used_rects])
+
+
+def _builtin_new_packer(rotation: bool = True) -> _MaxRectsPacker:
+    return _MaxRectsPacker(rotation=rotation)
+
+_new_packer = _builtin_new_packer
 
 try:
     import manifold3d as _m3d
@@ -61,7 +174,7 @@ except ImportError:
     _nearest_points = None
     _unary_union = None
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 PLUGIN_NAME = "Orca Anamorphic Shadow Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -300,6 +413,7 @@ def _sample_wall_grid(
             polys_raw = filled[0] if isinstance(filled, tuple) else filled
             codes_raw = filled[1] if (isinstance(filled, tuple) and len(filled) > 1) else [None] * len(polys_raw)
             cs_rings: List[List[Tuple[float, float]]] = []
+            poly_groups: List[Tuple[List[Tuple[float, float]], List[List[Tuple[float, float]]]]] = []
             for poly_pts, poly_codes in zip(polys_raw, codes_raw):
                 if len(poly_pts) < 3:
                     continue
@@ -311,6 +425,7 @@ def _sample_wall_grid(
                     sub_rings = [poly_pts[starts[k]:(starts[k + 1] if k + 1 < len(starts) else len(poly_pts))] for k in range(len(starts))]
                 else:
                     sub_rings = [poly_pts]
+                group_mm: List[List[Tuple[float, float]]] = []
                 for ring_pts in sub_rings:
                     if len(ring_pts) < 3:
                         continue
@@ -323,20 +438,22 @@ def _sample_wall_grid(
                     pts_mm.reverse()
                     if abs(_signed_area_2d(pts_mm)) > 1e-4:
                         cs_rings.append(pts_mm)
+                        group_mm.append(pts_mm)
+                if group_mm:
+                    # Preserve contourpy's exact outer -> holes ownership (never let outer border hole swallow inner shapes!)
+                    outer_r = group_mm[0]
+                    if _signed_area_2d(outer_r) < 0:
+                        outer_r = list(reversed(outer_r))
+                    hole_rs = []
+                    for hr in group_mm[1:]:
+                        if _signed_area_2d(hr) > 0:
+                            hr = list(reversed(hr))
+                        hole_rs.append(hr)
+                    poly_groups.append((outer_r, hole_rs))
 
-            if cs_rings and _ShapelyPoly is not None:
-                outers = [r for r in cs_rings if _signed_area_2d(r) > 0]
-                holes = [r for r in cs_rings if _signed_area_2d(r) < 0]
+            if poly_groups and _ShapelyPoly is not None:
                 built = []
-                for o in outers:
-                    po = _ShapelyPoly(o).buffer(0)
-                    if po.is_empty:
-                        continue
-                    my_h = []
-                    for hl in holes:
-                        phl = _ShapelyPoly(hl).buffer(0)
-                        if not phl.is_empty and po.contains(phl.representative_point()):
-                            my_h.append(hl)
+                for o, my_h in poly_groups:
                     pc = _ShapelyPoly(o, my_h).buffer(0)
                     if not pc.is_empty and pc.area > 0.25:
                         built.append(pc)
@@ -638,7 +755,7 @@ class AnamorphicShadowEngine:
         # 2) Compute Anamorphic Pre-Distorted Slide Mask (warped for upward projection angle tilt_deg!)
         slide_w = box_w - 2.0 * wall_t - 0.8
         slide_h = box_h - 4.0
-        res_x, res_y = 112, 84
+        res_x, res_y = 160, 120
         # Anamorphic keystone compensation: top of slide is closer/further depending on tilt angle
         k_factor = math.tan(math.radians(tilt_deg)) * 0.55
         uu = np.linspace(-1.0, 1.0, res_x)
@@ -797,7 +914,7 @@ class AnamorphicShadowEngine:
             packer.pack()
             rects = packer.rect_list()
             if len(rects) == len(valid):
-                engine = "rectpack"
+                engine = "maxrects"
                 by_idx = {it["idx"]: it for it in valid}
                 for b_idx, rx, ry, rw, rh, rid in rects:
                     it = by_idx[rid]
@@ -1051,8 +1168,7 @@ class AnamorphicShadowEngine:
             zf.writestr("_rels/.rels", rels_xml)
             zf.writestr("3D/3dmodel.model", model_xml)
             zf.writestr("Metadata/model_settings.config", ms_xml)
-            if proj_cfg:
-                zf.writestr("Metadata/project_settings.config", proj_cfg)
+            # Printer-preserving .3MF: never write Metadata/project_settings.config
         return buf.getvalue()
 
     @staticmethod
@@ -1237,7 +1353,7 @@ html[data-theme="dark"] select,html[data-theme="dark"] select option,html[data-t
   <div class="topbar">
     <div class="brand">
       <h1>Anamorphic Shadow Studio</h1>
-      <span class="badge">v__VER__ · Ray-Cast Optical</span>
+      <span class="badge">v__VER__ · <span data-i18n="badge_sub">Ray-Cast Optical</span></span>
     </div>
     <div style="display:flex;align-items:center;gap:6px;">
       <select id="matSel" style="width:auto;padding:3px 7px;font-size:11px;">
@@ -1253,11 +1369,11 @@ html[data-theme="dark"] select,html[data-theme="dark"] select option,html[data-t
 
   <div class="recipes">
     <span class="recipes-lbl" data-i18n="lbl_presets">1-Click Presets:</span>
-    <button type="button" class="chip active" data-preset="dragon_tcg">Dragon TCG Card Frame</button>
-    <button type="button" class="chip" data-preset="bat_photo">Bat Hero Photo Frame</button>
-    <button type="button" class="chip" data-preset="moon_night">Star & Moon Nightlight</button>
-    <button type="button" class="chip" data-preset="portrait_ams">Portrait AMS Projector</button>
-    <button type="button" class="chip" data-preset="name_stencil">Name Stencil Projector</button>
+    <button type="button" class="chip active" data-preset="dragon_tcg" data-i18n="p_dragon">Dragon TCG Card Frame</button>
+    <button type="button" class="chip" data-preset="bat_photo" data-i18n="p_bat">Bat Hero Photo Frame</button>
+    <button type="button" class="chip" data-preset="moon_night" data-i18n="p_moon">Star &amp; Moon Nightlight</button>
+    <button type="button" class="chip" data-preset="portrait_ams" data-i18n="p_portrait">Portrait AMS Projector</button>
+    <button type="button" class="chip" data-preset="name_stencil" data-i18n="p_stencil">Name Stencil Projector</button>
   </div>
 
   <div class="main">
@@ -1269,20 +1385,20 @@ html[data-theme="dark"] select,html[data-theme="dark"] select option,html[data-t
           <button type="button" class="vbtn" data-layout="3d" data-i18n="v_3d">3D Model</button>
         </div>
         <div class="vp-btns">
-          <button type="button" class="vbtn" data-cam="orbit">Orbit</button>
-          <button type="button" class="vbtn" data-cam="top">Top</button>
-          <button type="button" class="vbtn" data-cam="front">Front</button>
+          <button type="button" class="vbtn" data-cam="orbit" data-i18n="cam_orbit">Orbit</button>
+          <button type="button" class="vbtn" data-cam="top" data-i18n="cam_top">Top</button>
+          <button type="button" class="vbtn" data-cam="front" data-i18n="cam_front">Front</button>
           <button type="button" class="vbtn" id="btnRefresh3d" data-i18n="btn_refresh">Refresh 3D</button>
         </div>
       </div>
 
       <div id="dualViews" class="dual-views">
         <div class="pane" id="paneShadow">
-          <span class="pane-tag" id="shadowTag">Live Wall Shadow Simulator</span>
+          <span class="pane-tag" id="shadowTag" data-i18n="tag_shadow">Live Wall Shadow Simulator</span>
           <canvas id="shadowCanvas" class="view-cv"></canvas>
         </div>
         <div class="pane" id="pane3d">
-          <span class="pane-tag">Watertight 3D Print Preview</span>
+          <span class="pane-tag" data-i18n="tag_3d">Watertight 3D Print Preview</span>
           <canvas id="vpCanvas" class="view-cv"></canvas>
         </div>
       </div>
@@ -1303,115 +1419,115 @@ html[data-theme="dark"] select,html[data-theme="dark"] select option,html[data-t
         <div class="card-title"><span data-i18n="sec_mode">1. Projection Architecture</span></div>
         <label class="lbl" data-i18n="lbl_arch">Box / Frame Mode</label>
         <select id="modeSel" style="margin-bottom:7px;">
-          <option value="wall_frame">Wall-Mounted Shadow Frame (4-Wall Ray-Cast)</option>
-          <option value="projector_box">Tabletop Portrait / Stencil Projector Box</option>
+          <option value="wall_frame" data-i18n="m_wall">Wall-Mounted Shadow Frame (4-Wall Ray-Cast)</option>
+          <option value="projector_box" data-i18n="m_proj">Tabletop Portrait / Stencil Projector Box</option>
         </select>
 
         <div id="wallOpts">
           <div class="row">
             <div>
-              <label class="lbl">Center Insert Size</label>
+              <label class="lbl" data-i18n="lbl_insert">Center Insert Size</label>
               <select id="insertPreset">
-                <option value="tcg">TCG Card (66 x 91 mm)</option>
-                <option value="photo">Photo 10x15 (102 x 152 mm)</option>
-                <option value="square">Square Emblem (80 x 80 mm)</option>
-                <option value="custom">Custom Size</option>
+                <option value="tcg" data-i18n="ins_tcg">TCG Card (66 x 91 mm)</option>
+                <option value="photo" data-i18n="ins_photo">Photo 10x15 (102 x 152 mm)</option>
+                <option value="square" data-i18n="ins_square">Square Emblem (80 x 80 mm)</option>
+                <option value="custom" data-i18n="ins_custom">Custom Size</option>
               </select>
             </div>
             <div>
-              <label class="lbl">Print Layout</label>
+              <label class="lbl" data-i18n="lbl_layout">Print Layout</label>
               <select id="flatPackSel">
-                <option value="0">1-Piece Assembled Frame</option>
-                <option value="1">Flat-Pack 5 Pieces (0 Supports)</option>
+                <option value="0" data-i18n="lay_1pc">1-Piece Assembled Frame</option>
+                <option value="1" data-i18n="lay_flat">Flat-Pack 5 Pieces (0 Supports)</option>
               </select>
             </div>
           </div>
           <div class="row3">
-            <div><label class="lbl">Frame W</label><input type="number" id="inFW" value="72" step="1"></div>
-            <div><label class="lbl">Frame H</label><input type="number" id="inFH" value="97" step="1"></div>
-            <div><label class="lbl">Depth (mm)</label><input type="number" id="inFD" value="32" step="1"></div>
+            <div><label class="lbl" data-i18n="lbl_fw">Frame W</label><input type="number" id="inFW" value="72" step="1"></div>
+            <div><label class="lbl" data-i18n="lbl_fh">Frame H</label><input type="number" id="inFH" value="97" step="1"></div>
+            <div><label class="lbl" data-i18n="lbl_depth">Depth (mm)</label><input type="number" id="inFD" value="32" step="1"></div>
           </div>
           <div class="row3">
-            <div><label class="lbl">LED Z (mm)</label><input type="number" id="inLedZ" value="40" step="1"></div>
-            <div><label class="lbl">Wall Shadow W</label><input type="number" id="inSW" value="460" step="10"></div>
-            <div><label class="lbl">Wall Shadow H</label><input type="number" id="inSH" value="420" step="10"></div>
+            <div><label class="lbl" data-i18n="lbl_ledz">LED Z (mm)</label><input type="number" id="inLedZ" value="40" step="1"></div>
+            <div><label class="lbl" data-i18n="lbl_sw">Wall Shadow W</label><input type="number" id="inSW" value="460" step="10"></div>
+            <div><label class="lbl" data-i18n="lbl_sh">Wall Shadow H</label><input type="number" id="inSH" value="420" step="10"></div>
           </div>
-          <label class="chk"><input type="checkbox" id="chkLedArm" checked> <span>Include Central 5mm Point-LED Arm</span></label>
+          <label class="chk"><input type="checkbox" id="chkLedArm" checked> <span data-i18n="chk_ledarm">Include Central 5mm Point-LED Arm</span></label>
         </div>
 
         <div id="projOpts" style="display:none;">
           <div class="row">
             <div>
-              <label class="lbl">Slide Mask Type</label>
+              <label class="lbl" data-i18n="lbl_mask">Slide Mask Type</label>
               <select id="maskModeSel">
-                <option value="ams_clear">2-Color AMS (Clear + Black Portrait)</option>
-                <option value="stencil">1-Color Stencil Cutout + Auto-Bridges</option>
+                <option value="ams_clear" data-i18n="mask_ams">2-Color AMS (Clear + Black Portrait)</option>
+                <option value="stencil" data-i18n="mask_stencil">1-Color Stencil Cutout + Auto-Bridges</option>
               </select>
             </div>
             <div>
-              <label class="lbl">LED Mount Cradle</label>
+              <label class="lbl" data-i18n="lbl_led">LED Mount Cradle</label>
               <select id="ledTypeSel">
-                <option value="led_5mm">5mm Clear Point LED</option>
-                <option value="cob_10mm">10mm COB Point LED</option>
-                <option value="tealight">Tea Light Cradle (38mm)</option>
+                <option value="led_5mm" data-i18n="led_5mm">5mm Clear Point LED</option>
+                <option value="cob_10mm" data-i18n="led_10mm">10mm COB Point LED</option>
+                <option value="tealight" data-i18n="led_tea">Tea Light Cradle (38mm)</option>
               </select>
             </div>
           </div>
           <div class="row3">
-            <div><label class="lbl">Box W</label><input type="number" id="inPW" value="120" step="2"></div>
-            <div><label class="lbl">Box H</label><input type="number" id="inPH" value="75" step="2"></div>
-            <div><label class="lbl">Tilt (deg)</label><input type="number" id="inTilt" value="24" min="0" max="55" step="2"></div>
+            <div><label class="lbl" data-i18n="lbl_bw">Box W</label><input type="number" id="inPW" value="120" step="2"></div>
+            <div><label class="lbl" data-i18n="lbl_bh">Box H</label><input type="number" id="inPH" value="75" step="2"></div>
+            <div><label class="lbl" data-i18n="lbl_tilt">Tilt (deg)</label><input type="number" id="inTilt" value="24" min="0" max="55" step="2"></div>
           </div>
-          <div class="tip">Tip: Use a clear point-source LED (no frosted diffuser) for razor-sharp wall shadows. 2-Color AMS Clear+Black holds floating portrait details with zero bridges!</div>
+          <div class="tip" data-i18n="proj_tip">Tip: Use a clear point-source LED (no frosted diffuser) for razor-sharp wall shadows. 2-Color AMS Clear+Black holds floating portrait details with zero bridges!</div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-title"><span data-i18n="sec_art">2. Shadow Artwork (Image / Silhouette / Text)</span></div>
         <div style="display:flex;gap:4px;margin-bottom:7px;">
-          <button type="button" class="chip art-tab active" data-art="builtin">Built-in Silhouettes</button>
-          <button type="button" class="chip art-tab" data-art="upload">Upload PNG/JPG/SVG</button>
-          <button type="button" class="chip art-tab" data-art="text">Custom Text</button>
+          <button type="button" class="chip art-tab active" data-art="builtin" data-i18n="tab_builtin">Built-in Silhouettes</button>
+          <button type="button" class="chip art-tab" data-art="upload" data-i18n="tab_upload">Upload PNG/JPG/SVG</button>
+          <button type="button" class="chip art-tab" data-art="text" data-i18n="tab_text">Custom Text</button>
         </div>
 
         <div id="artBuiltin">
           <select id="silSel">
-            <option value="dragon">Winged Dragon (Charizard Style)</option>
-            <option value="bat">Bat Hero Silhouette</option>
-            <option value="cat_moon">Cat on Crescent Moon</option>
-            <option value="stars_moon">Stars & Moon Nightlight</option>
-            <option value="wolf">Howling Wolf Crest</option>
-            <option value="portrait_demo">High-Contrast Portrait Demo</option>
+            <option value="dragon" data-i18n="sil_dragon">Winged Dragon (Charizard Style)</option>
+            <option value="bat" data-i18n="sil_bat">Bat Hero Silhouette</option>
+            <option value="cat_moon" data-i18n="sil_cat">Cat on Crescent Moon</option>
+            <option value="stars_moon" data-i18n="sil_stars">Stars &amp; Moon Nightlight</option>
+            <option value="wolf" data-i18n="sil_wolf">Howling Wolf Crest</option>
+            <option value="portrait_demo" data-i18n="sil_portrait">High-Contrast Portrait Demo</option>
           </select>
         </div>
 
         <div id="artUpload" style="display:none;">
           <div style="display:flex;gap:6px;align-items:center;margin-bottom:5px;">
-            <button type="button" class="btn btn-sec btn-sm" id="btnUploadImg">Choose PNG / JPG / SVG</button>
+            <button type="button" class="btn btn-sec btn-sm" id="btnUploadImg" data-i18n="btn_upload">Choose PNG / JPG / SVG</button>
             <input type="file" id="inImgFile" accept="image/png,image/jpeg,image/svg+xml,image/webp" style="display:none;">
-            <label class="chk" style="margin-left:auto;"><input type="checkbox" id="chkInv"> <span>Invert</span></label>
+            <label class="chk" style="margin-left:auto;"><input type="checkbox" id="chkInv"> <span data-i18n="lbl_invert">Invert</span></label>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
-            <span style="font-size:10.5px;color:var(--muted);">Contrast</span>
+            <span style="font-size:10.5px;color:var(--muted);" data-i18n="lbl_contrast">Contrast</span>
             <input type="range" id="inThr" min="25" max="230" value="128" style="flex:1;">
           </div>
         </div>
 
         <div id="artText" style="display:none;">
-          <label class="lbl">Projected Text (Full Accents Supported)</label>
+          <label class="lbl" data-i18n="lbl_text">Projected Text (Full Accents Supported)</label>
           <input type="text" id="inTxt" value="SEVENLABS" maxlength="18">
         </div>
       </div>
 
       <div class="card">
-        <div class="card-title"><span data-i18n="sec_eng">3. Print Engineering & Colors</span></div>
+        <div class="card-title"><span data-i18n="sec_eng">3. Print Engineering &amp; Colors</span></div>
         <div class="row3">
-          <div><label class="lbl">Wall (mm)</label><input type="number" id="inWall" value="2.4" step="0.2" min="1.6" max="4.0"></div>
-          <div><label class="lbl">Bridge (mm)</label><input type="number" id="inBridge" value="1.6" step="0.2" min="1.0" max="3.5"></div>
-          <div><label class="lbl">Frame Color</label><input type="color" id="inBaseCol" value="#EF4444"></div>
+          <div><label class="lbl" data-i18n="lbl_wall">Wall (mm)</label><input type="number" id="inWall" value="2.4" step="0.2" min="1.6" max="4.0"></div>
+          <div><label class="lbl" data-i18n="lbl_bridge">Bridge (mm)</label><input type="number" id="inBridge" value="1.6" step="0.2" min="1.0" max="3.5"></div>
+          <div><label class="lbl" data-i18n="lbl_color">Frame Color</label><input type="color" id="inBaseCol" value="#EF4444"></div>
         </div>
-        <label class="chk"><input type="checkbox" id="chkSupportFree" checked> <span>Support-Free Solid Walls (Zero Floating Regions)</span></label>
-          <label class="chk"><input type="checkbox" id="chkBridges" checked> <span>Auto-Bridge Floating Islands (Shapely)</span></label>
+        <label class="chk"><input type="checkbox" id="chkSupportFree" checked> <span data-i18n="chk_supfree">Support-Free Solid Walls (Zero Floating Regions)</span></label>
+        <label class="chk"><input type="checkbox" id="chkBridges" checked> <span data-i18n="chk_bridges">Auto-Bridge Floating Islands (Shapely)</span></label>
       </div>
     </div>
   </div>
@@ -1421,22 +1537,14 @@ html[data-theme="dark"] select,html[data-theme="dark"] select option,html[data-t
       <button type="button" class="btn btn-pri" id="btn3mf" data-i18n="btn_3mf">Export .3MF</button>
       <button type="button" class="btn btn-sec" id="btnStl" data-i18n="btn_stl">Export .STL</button>
     </div>
-    <span style="font-size:11px;color:var(--muted);" id="footStatus">Ready · Exact Ray-Cast Optical Geometry</span>
+    <span style="font-size:11px;color:var(--muted);" id="footStatus" data-i18n="foot_ready">Ready · Exact Ray-Cast Optical Geometry</span>
   </div>
 </div>
 
 <div id="toastBox" class="toast"></div>
 
 <script>
-const I18N = {
-  en:{lbl_presets:"1-Click Presets:",v_dual:"Split View",v_shadow:"Wall Shadow Sim",v_3d:"3D Model",btn_refresh:"Refresh 3D",sec_mode:"1. Projection Architecture",lbl_arch:"Box / Frame Mode",sec_art:"2. Shadow Artwork (Image / Silhouette / Text)",sec_eng:"3. Print Engineering & Colors",btn_3mf:"Export .3MF",btn_stl:"Export .STL"},
-  pt:{lbl_presets:"Presets 1-Clique:",v_dual:"Tela Dividida",v_shadow:"Simulador de Sombra",v_3d:"Modelo 3D",btn_refresh:"Atualizar 3D",sec_mode:"1. Arquitetura de Projeção",lbl_arch:"Modo da Caixa / Moldura",sec_art:"2. Arte da Sombra (Imagem / Silhueta / Texto)",sec_eng:"3. Engenharia de Impressão e Cores",btn_3mf:"Exportar .3MF",btn_stl:"Exportar .STL"},
-  es:{lbl_presets:"Presets 1-Clic:",v_dual:"Vista Dividida",v_shadow:"Simulador de Sombra",v_3d:"Modelo 3D",btn_refresh:"Actualizar 3D",sec_mode:"1. Arquitectura de Proyección",lbl_arch:"Modo de Caja / Marco",sec_art:"2. Arte de Sombra (Imagen / Silueta / Texto)",sec_eng:"3. Ingeniería y Colores",btn_3mf:"Exportar .3MF",btn_stl:"Exportar .STL"},
-  de:{lbl_presets:"1-Klick-Presets:",v_dual:"Geteilte Ansicht",v_shadow:"Schatten-Simulator",v_3d:"3D-Modell",btn_refresh:"3D aktualisieren",sec_mode:"1. Projektions-Architektur",lbl_arch:"Box- / Rahmen-Modus",sec_art:"2. Schatten-Motiv (Bild / Silhouette / Text)",sec_eng:"3. Druck-Parameter & Farben",btn_3mf:".3MF exportieren",btn_stl:".STL exportieren"},
-  fr:{lbl_presets:"Préréglages 1-Clic:",v_dual:"Vue Partagée",v_shadow:"Simulateur d'Ombre",v_3d:"Modèle 3D",btn_refresh:"Actualiser 3D",sec_mode:"1. Architecture de Projection",lbl_arch:"Mode Boîte / Cadre",sec_art:"2. Visuel d'Ombre (Image / Silhouette / Texte)",sec_eng:"3. Ingénierie & Couleurs",btn_3mf:"Exporter .3MF",btn_stl:"Exporter .STL"},
-  zh:{lbl_presets:"一键预设:",v_dual:"分屏视图",v_shadow:"墙面阴影模拟",v_3d:"3D 模型",btn_refresh:"刷新 3D",sec_mode:"1. 投影结构模式",lbl_arch:"盒体 / 画框模式",sec_art:"2. 阴影图案 (图片 / 剪影 / 文字)",sec_eng:"3. 打印工程与颜色",btn_3mf:"导出 .3MF",btn_stl:"导出 .STL"},
-  ja:{lbl_presets:"1クリックプリセット:",v_dual:"分割表示",v_shadow:"壁面影シミュレーター",v_3d:"3Dモデル",btn_refresh:"3D更新",sec_mode:"1. 投影構造モード",lbl_arch:"ボックス / フレーム",sec_art:"2. 影アート (画像 / シルエット / 文字)",sec_eng:"3. 印刷設定・カラー",btn_3mf:".3MF 出力",btn_stl:".STL 出力"}
-};
+const I18N = {"en":{"badge_sub":"Ray-Cast Optical","lbl_presets":"1-Click Presets:","p_dragon":"Dragon TCG Card Frame","p_bat":"Bat Hero Photo Frame","p_moon":"Star & Moon Nightlight","p_portrait":"Portrait AMS Projector","p_stencil":"Name Stencil Projector","v_dual":"Split View","v_shadow":"Wall Shadow Sim","v_3d":"3D Model","cam_orbit":"Orbit","cam_top":"Top","cam_front":"Front","btn_refresh":"Refresh 3D","tag_shadow":"Live Wall Shadow Simulator","tag_3d":"Watertight 3D Print Preview","sec_mode":"1. Projection Architecture","lbl_arch":"Box / Frame Mode","m_wall":"Wall-Mounted Shadow Frame (4-Wall Ray-Cast)","m_proj":"Tabletop Portrait / Stencil Projector Box","lbl_insert":"Center Insert Size","ins_tcg":"TCG Card (66 x 91 mm)","ins_photo":"Photo 10x15 (102 x 152 mm)","ins_square":"Square Emblem (80 x 80 mm)","ins_custom":"Custom Size","lbl_layout":"Print Layout","lay_1pc":"1-Piece Assembled Frame","lay_flat":"Flat-Pack 5 Pieces (0 Supports)","lbl_fw":"Frame W","lbl_fh":"Frame H","lbl_depth":"Depth (mm)","lbl_ledz":"LED Z (mm)","lbl_sw":"Wall Shadow W","lbl_sh":"Wall Shadow H","chk_ledarm":"Include Central 5mm Point-LED Arm","lbl_mask":"Slide Mask Type","mask_ams":"2-Color AMS (Clear + Black Portrait)","mask_stencil":"1-Color Stencil Cutout + Auto-Bridges","lbl_led":"LED Mount Cradle","led_5mm":"5mm Clear Point LED","led_10mm":"10mm COB Point LED","led_tea":"Tea Light Cradle (38mm)","lbl_bw":"Box W","lbl_bh":"Box H","lbl_tilt":"Tilt (deg)","proj_tip":"Tip: Use a clear point-source LED (no frosted diffuser) for razor-sharp wall shadows. 2-Color AMS Clear+Black holds floating portrait details with zero bridges!","sec_art":"2. Shadow Artwork (Image / Silhouette / Text)","tab_builtin":"Built-in Silhouettes","tab_upload":"Upload PNG/JPG/SVG","tab_text":"Custom Text","sil_dragon":"Winged Dragon (Charizard Style)","sil_bat":"Bat Hero Silhouette","sil_cat":"Cat on Crescent Moon","sil_stars":"Stars & Moon Nightlight","sil_wolf":"Howling Wolf Crest","sil_portrait":"High-Contrast Portrait Demo","btn_upload":"Choose PNG / JPG / SVG","lbl_invert":"Invert","lbl_contrast":"Contrast","lbl_text":"Projected Text (Full Accents Supported)","sec_eng":"3. Print Engineering & Colors","lbl_wall":"Wall (mm)","lbl_bridge":"Bridge (mm)","lbl_color":"Frame Color","chk_supfree":"Support-Free Solid Walls (Zero Floating Regions)","chk_bridges":"Auto-Bridge Floating Islands (Shapely)","btn_3mf":"Export .3MF","btn_stl":"Export .STL","foot_ready":"Ready · Exact Ray-Cast Optical Geometry","hud_wall":"Wall","hud_open_edges":"Open Edges","hud_tris":"tris","hud_colors":"colors","hud_bridges":"Auto-Bridges","msg_raycasting":"Ray-casting 3D geometry...","msg_exported":"Exported","msg_error":"Error","msg_loaded_img":"Loaded shadow image","theme_auto":"Theme: Auto","theme_dark":"Theme: Dark","theme_light":"Theme: Light"},"pt":{"badge_sub":"Óptica Ray-Cast","lbl_presets":"Presets 1-Clique:","p_dragon":"Moldura Carta TCG Dragão","p_bat":"Moldura Foto Morcego","p_moon":"Luminária Lua e Estrelas","p_portrait":"Projetor Retrato AMS","p_stencil":"Projetor Estêncil Nome","v_dual":"Tela Dividida","v_shadow":"Simulador de Sombra","v_3d":"Modelo 3D","cam_orbit":"Órbita","cam_top":"Topo","cam_front":"Frente","btn_refresh":"Atualizar 3D","tag_shadow":"Simulador de Sombra na Parede","tag_3d":"Prévia 3D Estanque para Impressão","sec_mode":"1. Arquitetura de Projeção","lbl_arch":"Modo da Caixa / Moldura","m_wall":"Moldura de Parede (Ray-Cast 4 Paredes)","m_proj":"Caixa Projetora de Mesa (Retrato / Estêncil)","lbl_insert":"Tamanho do Encaixe Central","ins_tcg":"Carta TCG (66 x 91 mm)","ins_photo":"Foto 10x15 (102 x 152 mm)","ins_square":"Emblema Quadrado (80 x 80 mm)","ins_custom":"Tamanho Personalizado","lbl_layout":"Layout de Impressão","lay_1pc":"Moldura Montada em 1 Peça","lay_flat":"Desmontável 5 Peças (0 Suportes)","lbl_fw":"Larg. Moldura","lbl_fh":"Alt. Moldura","lbl_depth":"Profund. (mm)","lbl_ledz":"LED Z (mm)","lbl_sw":"Larg. Sombra","lbl_sh":"Alt. Sombra","chk_ledarm":"Incluir Braço Central p/ LED Pontual 5mm","lbl_mask":"Tipo de Máscara Deslizante","mask_ams":"AMS 2 Cores (Transparente + Retrato Preto)","mask_stencil":"Estêncil 1 Cor + Pontes Automáticas","lbl_led":"Suporte do LED","led_5mm":"LED Pontual Claro 5mm","led_10mm":"LED COB Pontual 10mm","led_tea":"Suporte Vela LED (38mm)","lbl_bw":"Larg. Caixa","lbl_bh":"Alt. Caixa","lbl_tilt":"Inclinação (°)","proj_tip":"Dica: Use um LED pontual transparente (sem difusor fosco) para sombras super nítidas. O modo AMS 2 Cores segura detalhes flutuantes sem pontes!","sec_art":"2. Arte da Sombra (Imagem / Silhueta / Texto)","tab_builtin":"Silhuetas Prontas","tab_upload":"Enviar PNG/JPG/SVG","tab_text":"Texto Personalizado","sil_dragon":"Dragão Alado (Estilo Charizard)","sil_bat":"Silhueta Herói Morcego","sil_cat":"Gato na Lua Crescente","sil_stars":"Luminária Estrelas e Lua","sil_wolf":"Brasão Lobo Uivando","sil_portrait":"Demo Retrato Alto Contraste","btn_upload":"Escolher PNG / JPG / SVG","lbl_invert":"Inverter","lbl_contrast":"Contraste","lbl_text":"Texto Projetado (Suporte Total a Acentos)","sec_eng":"3. Engenharia de Impressão e Cores","lbl_wall":"Parede (mm)","lbl_bridge":"Ponte (mm)","lbl_color":"Cor da Moldura","chk_supfree":"Paredes Sólidas Sem Suporte (Zero Regiões Flutuantes)","chk_bridges":"Pontes Automáticas p/ Ilhas Flutuantes (Shapely)","btn_3mf":"Exportar .3MF","btn_stl":"Exportar .STL","foot_ready":"Pronto · Geometria Óptica Ray-Cast Exata","hud_wall":"Parede","hud_open_edges":"Arestas Abertas","hud_tris":"triângulos","hud_colors":"cores","hud_bridges":"Pontes Auto","msg_raycasting":"Calculando geometria 3D ray-cast...","msg_exported":"Exportado","msg_error":"Erro","msg_loaded_img":"Imagem de sombra carregada","theme_auto":"Tema: Automático","theme_dark":"Tema: Escuro","theme_light":"Tema: Claro"},"es":{"badge_sub":"Óptica Ray-Cast","lbl_presets":"Presets 1-Clic:","p_dragon":"Marco Carta TCG Dragón","p_bat":"Marco Foto Murciélago","p_moon":"Luz Nocturna Luna y Estrellas","p_portrait":"Proyector Retrato AMS","p_stencil":"Proyector Esténcil Nombre","v_dual":"Vista Dividida","v_shadow":"Simulador de Sombra","v_3d":"Modelo 3D","cam_orbit":"Órbita","cam_top":"Superior","cam_front":"Frontal","btn_refresh":"Actualizar 3D","tag_shadow":"Simulador de Sombra en Pared","tag_3d":"Vista Previa 3D Estanca","sec_mode":"1. Arquitectura de Proyección","lbl_arch":"Modo de Caja / Marco","m_wall":"Marco de Pared (Ray-Cast 4 Paredes)","m_proj":"Caja Proyectora de Mesa (Retrato / Esténcil)","lbl_insert":"Tamaño del Inserto Central","ins_tcg":"Carta TCG (66 x 91 mm)","ins_photo":"Foto 10x15 (102 x 152 mm)","ins_square":"Emblema Cuadrado (80 x 80 mm)","ins_custom":"Tamaño Personalizado","lbl_layout":"Disposición de Impresión","lay_1pc":"Marco Ensamblado en 1 Pieza","lay_flat":"Desarmable 5 Piezas (0 Soportes)","lbl_fw":"Ancho Marco","lbl_fh":"Alto Marco","lbl_depth":"Profund. (mm)","lbl_ledz":"LED Z (mm)","lbl_sw":"Ancho Sombra","lbl_sh":"Alto Sombra","chk_ledarm":"Incluir Brazo Central para LED Puntual 5mm","lbl_mask":"Tipo de Máscara Deslizante","mask_ams":"AMS 2 Colores (Transparente + Retrato Negro)","mask_stencil":"Esténcil 1 Color + Puentes Automáticos","lbl_led":"Soporte de LED","led_5mm":"LED Puntual Claro 5mm","led_10mm":"LED COB Puntual 10mm","led_tea":"Soporte Vela LED (38mm)","lbl_bw":"Ancho Caja","lbl_bh":"Alto Caja","lbl_tilt":"Inclinación (°)","proj_tip":"Consejo: Usa un LED puntual transparente (sin difusor esmerilado) para sombras súper nítidas. ¡AMS 2 Colores sostiene detalles flotantes sin puentes!","sec_art":"2. Arte de Sombra (Imagen / Silueta / Texto)","tab_builtin":"Siluetas Incluidas","tab_upload":"Subir PNG/JPG/SVG","tab_text":"Texto Personalizado","sil_dragon":"Dragón Alado (Estilo Charizard)","sil_bat":"Silueta Héroe Murciélago","sil_cat":"Gato en Luna Creciente","sil_stars":"Luz Nocturna Estrellas y Luna","sil_wolf":"Escudo Lobo Aullando","sil_portrait":"Demo Retrato Alto Contraste","btn_upload":"Elegir PNG / JPG / SVG","lbl_invert":"Invertir","lbl_contrast":"Contraste","lbl_text":"Texto Proyectado (Soporte Total de Acentos)","sec_eng":"3. Ingeniería de Impresión y Colores","lbl_wall":"Pared (mm)","lbl_bridge":"Puente (mm)","lbl_color":"Color del Marco","chk_supfree":"Paredes Sólidas Sin Soportes (Cero Regiones Flotantes)","chk_bridges":"Puentes Automáticos para Islas Flotantes (Shapely)","btn_3mf":"Exportar .3MF","btn_stl":"Exportar .STL","foot_ready":"Listo · Geometría Óptica Ray-Cast Exacta","hud_wall":"Pared","hud_open_edges":"Aristas Abiertas","hud_tris":"triángulos","hud_colors":"colores","hud_bridges":"Puentes Auto","msg_raycasting":"Calculando geometría 3D ray-cast...","msg_exported":"Exportado","msg_error":"Error","msg_loaded_img":"Imagen de sombra cargada","theme_auto":"Tema: Automático","theme_dark":"Tema: Oscuro","theme_light":"Tema: Claro"},"de":{"badge_sub":"Ray-Cast Optik","lbl_presets":"1-Klick-Presets:","p_dragon":"Drachen-TCG-Kartenrahmen","p_bat":"Fledermaus-Fotorahmen","p_moon":"Stern- & Mond-Nachtlicht","p_portrait":"Porträt-AMS-Projektor","p_stencil":"Namens-Schablonen-Projektor","v_dual":"Geteilte Ansicht","v_shadow":"Schatten-Simulator","v_3d":"3D-Modell","cam_orbit":"Orbit","cam_top":"Oben","cam_front":"Vorne","btn_refresh":"3D aktualisieren","tag_shadow":"Live-Wandschatten-Simulator","tag_3d":"Wasserdichte 3D-Druckvorschau","sec_mode":"1. Projektions-Architektur","lbl_arch":"Box- / Rahmen-Modus","m_wall":"Wand-Schattenrahmen (4-Wand-Ray-Cast)","m_proj":"Tisch-Porträt- / Schablonen-Projektorbox","lbl_insert":"Mitteleinsatz-Größe","ins_tcg":"TCG-Karte (66 x 91 mm)","ins_photo":"Foto 10x15 (102 x 152 mm)","ins_square":"Quadrat-Emblem (80 x 80 mm)","ins_custom":"Benutzerdefiniert","lbl_layout":"Druck-Layout","lay_1pc":"Einteiliger Rahmen","lay_flat":"Flachdruck 5 Teile (0 Stützen)","lbl_fw":"Rahmen B","lbl_fh":"Rahmen H","lbl_depth":"Tiefe (mm)","lbl_ledz":"LED Z (mm)","lbl_sw":"Wandschatten B","lbl_sh":"Wandschatten H","chk_ledarm":"Zentralen 5mm Punkt-LED-Arm einfügen","lbl_mask":"Einschubmasken-Typ","mask_ams":"2-Farben-AMS (Klar + Schwarzes Porträt)","mask_stencil":"1-Farben-Schablone + Auto-Stege","lbl_led":"LED-Halterung","led_5mm":"5mm klare Punkt-LED","led_10mm":"10mm COB-Punkt-LED","led_tea":"Teelicht-Halterung (38mm)","lbl_bw":"Box B","lbl_bh":"Box H","lbl_tilt":"Neigung (°)","proj_tip":"Tipp: Verwende eine klare Punkt-LED (ohne matten Diffusor) für gestochen scharfe Wandschatten. 2-Farben-AMS Klar+Schwarz hält schwebende Details ganz ohne Stege!","sec_art":"2. Schatten-Motiv (Bild / Silhouette / Text)","tab_builtin":"Fertige Silhouetten","tab_upload":"PNG/JPG/SVG hochladen","tab_text":"Eigener Text","sil_dragon":"Geflügelter Drache (Charizard-Stil)","sil_bat":"Fledermaus-Held-Silhouette","sil_cat":"Katze auf Mondsichel","sil_stars":"Sterne & Mond Nachtlicht","sil_wolf":"Heulender Wolf Wappen","sil_portrait":"Kontrastreiches Porträt-Demo","btn_upload":"PNG / JPG / SVG wählen","lbl_invert":"Invertieren","lbl_contrast":"Kontrast","lbl_text":"Projizierter Text (alle Umlaute unterstützt)","sec_eng":"3. Druck-Parameter & Farben","lbl_wall":"Wand (mm)","lbl_bridge":"Steg (mm)","lbl_color":"Rahmenfarbe","chk_supfree":"Stützfreie Vollwände (keine schwebenden Bereiche)","chk_bridges":"Auto-Stege für schwebende Inseln (Shapely)","btn_3mf":".3MF exportieren","btn_stl":".STL exportieren","foot_ready":"Bereit · Exakte Ray-Cast-Optikgeometrie","hud_wall":"Wand","hud_open_edges":"Offene Kanten","hud_tris":"Dreiecke","hud_colors":"Farben","hud_bridges":"Auto-Stege","msg_raycasting":"Berechne 3D-Ray-Cast-Geometrie...","msg_exported":"Exportiert","msg_error":"Fehler","msg_loaded_img":"Schattenbild geladen","theme_auto":"Design: Auto","theme_dark":"Design: Dunkel","theme_light":"Design: Hell"},"fr":{"badge_sub":"Optique Ray-Cast","lbl_presets":"Préréglages 1-Clic:","p_dragon":"Cadre Carte TCG Dragon","p_bat":"Cadre Photo Chauve-Souris","p_moon":"Veilleuse Étoiles & Lune","p_portrait":"Projecteur Portrait AMS","p_stencil":"Projecteur Pochoir Nom","v_dual":"Vue Partagée","v_shadow":"Simulateur d'Ombre","v_3d":"Modèle 3D","cam_orbit":"Orbite","cam_top":"Dessus","cam_front":"Face","btn_refresh":"Actualiser 3D","tag_shadow":"Simulateur d'Ombre Murale en Direct","tag_3d":"Aperçu 3D Étanche","sec_mode":"1. Architecture de Projection","lbl_arch":"Mode Boîte / Cadre","m_wall":"Cadre Mural d'Ombre (Ray-Cast 4 Parois)","m_proj":"Boîte Projecteur de Table (Portrait / Pochoir)","lbl_insert":"Taille de l'Insert Central","ins_tcg":"Carte TCG (66 x 91 mm)","ins_photo":"Photo 10x15 (102 x 152 mm)","ins_square":"Emblème Carré (80 x 80 mm)","ins_custom":"Taille Personnalisée","lbl_layout":"Disposition d'Impression","lay_1pc":"Cadre Assemblé en 1 Pièce","lay_flat":"À Plat 5 Pièces (0 Support)","lbl_fw":"Larg. Cadre","lbl_fh":"Haut. Cadre","lbl_depth":"Profond. (mm)","lbl_ledz":"LED Z (mm)","lbl_sw":"Larg. Ombre","lbl_sh":"Haut. Ombre","chk_ledarm":"Inclure le Bras Central LED Ponctuelle 5mm","lbl_mask":"Type de Masque Coulissant","mask_ams":"AMS 2 Couleurs (Transparent + Portrait Noir)","mask_stencil":"Pochoir 1 Couleur + Ponts Automatiques","lbl_led":"Support de LED","led_5mm":"LED Ponctuelle Claire 5mm","led_10mm":"LED COB Ponctuelle 10mm","led_tea":"Support Bougie LED (38mm)","lbl_bw":"Larg. Boîte","lbl_bh":"Haut. Boîte","lbl_tilt":"Inclinaison (°)","proj_tip":"Astuce : Utilisez une LED ponctuelle claire (sans diffuseur givré) pour des ombres ultra-nettes. L'AMS 2 Couleurs maintient les détails flottants sans ponts !","sec_art":"2. Visuel d'Ombre (Image / Silhouette / Texte)","tab_builtin":"Silhouettes Intégrées","tab_upload":"Importer PNG/JPG/SVG","tab_text":"Texte Personnalisé","sil_dragon":"Dragon Ailé (Style Dracaufeu)","sil_bat":"Silhouette Héros Chauve-Souris","sil_cat":"Chat sur Croissant de Lune","sil_stars":"Veilleuse Étoiles & Lune","sil_wolf":"Blason Loup Hurlant","sil_portrait":"Démo Portrait Haut Contraste","btn_upload":"Choisir PNG / JPG / SVG","lbl_invert":"Inverser","lbl_contrast":"Contraste","lbl_text":"Texte Projeté (Accents Supportés)","sec_eng":"3. Ingénierie & Couleurs","lbl_wall":"Paroi (mm)","lbl_bridge":"Pont (mm)","lbl_color":"Couleur du Cadre","chk_supfree":"Parois Pleines Sans Support (Zéro Zone Flottante)","chk_bridges":"Ponts Automatiques pour Îlots Flottants (Shapely)","btn_3mf":"Exporter .3MF","btn_stl":"Exporter .STL","foot_ready":"Prêt · Géométrie Optique Ray-Cast Exacte","hud_wall":"Mur","hud_open_edges":"Arêtes Ouvertes","hud_tris":"triangles","hud_colors":"couleurs","hud_bridges":"Ponts Auto","msg_raycasting":"Calcul de la géométrie 3D ray-cast...","msg_exported":"Exporté","msg_error":"Erreur","msg_loaded_img":"Image d'ombre chargée","theme_auto":"Thème : Auto","theme_dark":"Thème : Sombre","theme_light":"Thème : Clair"},"zh":{"badge_sub":"光线投射光学","lbl_presets":"一键预设:","p_dragon":"飞龙 TCG 卡牌画框","p_bat":"蝙蝠侠英雄相框","p_moon":"星月小夜灯","p_portrait":"人像 AMS 投影盒","p_stencil":"姓名镂空投影盒","v_dual":"分屏视图","v_shadow":"墙面阴影模拟","v_3d":"3D 模型","cam_orbit":"旋转","cam_top":"顶视","cam_front":"正视","btn_refresh":"刷新 3D","tag_shadow":"实时墙面阴影模拟器","tag_3d":"水密 3D 打印预览","sec_mode":"1. 投影结构模式","lbl_arch":"盒体 / 画框模式","m_wall":"壁挂阴影画框（四壁光线投射）","m_proj":"桌面人像 / 镂空投影盒","lbl_insert":"中心卡槽尺寸","ins_tcg":"TCG 卡牌 (66 x 91 mm)","ins_photo":"10x15 照片 (102 x 152 mm)","ins_square":"方形徽章 (80 x 80 mm)","ins_custom":"自定义尺寸","lbl_layout":"打印排布","lay_1pc":"一体成型画框","lay_flat":"5片平铺拼装（零支撑）","lbl_fw":"画框宽","lbl_fh":"画框高","lbl_depth":"深度 (mm)","lbl_ledz":"LED Z (mm)","lbl_sw":"墙影宽","lbl_sh":"墙影高","chk_ledarm":"包含中心 5mm 点光源 LED 支架臂","lbl_mask":"插片遮罩类型","mask_ams":"双色 AMS（透明 + 黑色人像）","mask_stencil":"单色镂空 + 自动连接桥","lbl_led":"LED 底座规格","led_5mm":"5mm 透明点光源 LED","led_10mm":"10mm COB 点光源 LED","led_tea":"电子蜡烛灯座 (38mm)","lbl_bw":"盒宽","lbl_bh":"盒高","lbl_tilt":"倾角 (°)","proj_tip":"提示：请使用透明点光源 LED（无磨砂柔光罩）以获得锐利墙面阴影。双色 AMS 透明+黑色可零桥接托住悬空人像细节！","sec_art":"2. 阴影图案 (图片 / 剪影 / 文字)","tab_builtin":"内置剪影","tab_upload":"上传 PNG/JPG/SVG","tab_text":"自定义文字","sil_dragon":"飞翼巨龙（喷火龙风格）","sil_bat":"蝙蝠英雄剪影","sil_cat":"新月猫咪","sil_stars":"星月小夜灯","sil_wolf":"嚎月孤狼徽章","sil_portrait":"高对比度人像示例","btn_upload":"选择 PNG / JPG / SVG","lbl_invert":"反相","lbl_contrast":"对比度","lbl_text":"投影文字（支持完整多语言字符）","sec_eng":"3. 打印工程与颜色","lbl_wall":"壁厚 (mm)","lbl_bridge":"桥宽 (mm)","lbl_color":"画框颜色","chk_supfree":"免支撑实体壁（零悬空区域）","chk_bridges":"自动桥接孤岛（Shapely）","btn_3mf":"导出 .3MF","btn_stl":"导出 .STL","foot_ready":"就绪 · 精确光线投射光学几何","hud_wall":"墙影","hud_open_edges":"开放边","hud_tris":"三角面","hud_colors":"色","hud_bridges":"自动连接桥","msg_raycasting":"正在光线投射生成 3D 几何...","msg_exported":"已导出","msg_error":"错误","msg_loaded_img":"已加载阴影图片","theme_auto":"主题：自动","theme_dark":"主题：深色","theme_light":"主题：浅色"},"ja":{"badge_sub":"レイキャスト光学","lbl_presets":"1クリックプリセット:","p_dragon":"ドラゴン TCG カードフレーム","p_bat":"バットヒーロー フォトフレーム","p_moon":"星と月のナイトライト","p_portrait":"ポートレート AMS プロジェクター","p_stencil":"ネーム ステンシル投影ボックス","v_dual":"分割表示","v_shadow":"壁面影シミュレーター","v_3d":"3Dモデル","cam_orbit":"回転","cam_top":"上面","cam_front":"正面","btn_refresh":"3D更新","tag_shadow":"リアルタイム壁面影シミュレーター","tag_3d":"水密3Dプリントプレビュー","sec_mode":"1. 投影構造モード","lbl_arch":"ボックス / フレーム","m_wall":"壁掛け影フレーム（4面レイキャスト）","m_proj":"卓上ポートレート / ステンシル投影ボックス","lbl_insert":"中央インサートサイズ","ins_tcg":"TCGカード (66 x 91 mm)","ins_photo":"写真 10x15 (102 x 152 mm)","ins_square":"正方形エンブレム (80 x 80 mm)","ins_custom":"カスタムサイズ","lbl_layout":"印刷レイアウト","lay_1pc":"一体型フレーム（1パーツ）","lay_flat":"フラットパック 5パーツ（サポート不要）","lbl_fw":"枠幅","lbl_fh":"枠高","lbl_depth":"奥行 (mm)","lbl_ledz":"LED Z (mm)","lbl_sw":"壁面影 幅","lbl_sh":"壁面影 高","chk_ledarm":"中央 5mm 点光源 LED アームを含める","lbl_mask":"スライドマスク形式","mask_ams":"2色 AMS（クリア + 黒ポートレート）","mask_stencil":"単色ステンシル + 自動ブリッジ","lbl_led":"LED マウント台座","led_5mm":"5mm クリア点光源 LED","led_10mm":"10mm COB 点光源 LED","led_tea":"ティーライト台座 (38mm)","lbl_bw":"箱幅","lbl_bh":"箱高","lbl_tilt":"傾斜角 (°)","proj_tip":"ヒント：くっきりした壁面の影には透明な点光源LED（拡散カバーなし）をご使用ください。2色AMS（クリア+黒）ならブリッジなしで浮島ディテールを保持できます！","sec_art":"2. 影アート (画像 / シルエット / 文字)","tab_builtin":"内蔵シルエット","tab_upload":"PNG/JPG/SVG 読込","tab_text":"カスタム文字","sil_dragon":"翼竜ドラゴン（リザードン風）","sil_bat":"バットヒーロー シルエット","sil_cat":"三日月と猫","sil_stars":"星と月のナイトライト","sil_wolf":"遠吠えオオカミ紋章","sil_portrait":"高コントラスト人物デモ","btn_upload":"PNG / JPG / SVG を選択","lbl_invert":"反転","lbl_contrast":"コントラスト","lbl_text":"投影テキスト（多言語・アクセント対応）","sec_eng":"3. 印刷設定・カラー","lbl_wall":"壁厚 (mm)","lbl_bridge":"ブリッジ (mm)","lbl_color":"フレーム色","chk_supfree":"サポート不要ソリッド壁（浮島領域ゼロ）","chk_bridges":"浮島を自動ブリッジ接続（Shapely）","btn_3mf":".3MF 出力","btn_stl":".STL 出力","foot_ready":"準備完了 · 高精度レイキャスト光学ジオメトリ","hud_wall":"壁影","hud_open_edges":"開放エッジ","hud_tris":"ポリゴン","hud_colors":"色","hud_bridges":"自動ブリッジ","msg_raycasting":"3Dジオメトリをレイキャスト計算中...","msg_exported":"出力完了","msg_error":"エラー","msg_loaded_img":"影画像を読み込みました","theme_auto":"テーマ: 自動","theme_dark":"テーマ: ダーク","theme_light":"テーマ: ライト"}};
 
 let artSource = "builtin";
 let uploadedImg = null;
@@ -1455,7 +1563,39 @@ function showToast(msg, isErr){
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { t.style.display = "none"; }, isErr ? 5500 : 4200);
 }
-function applyLang(lc){ const d = I18N[lc] || I18N.en; document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (d[k]) el.textContent = d[k]; }); }
+let curLang = "en";
+let lastPreviewData = null;
+function tr(k){ return (I18N[curLang] && I18N[curLang][k]) || (I18N.en && I18N.en[k]) || k; }
+function updateHudLabels(){
+  if (!lastPreviewData) {
+    document.getElementById("hudShadow").textContent = tr("hud_wall") + ": 46 x 42 cm";
+    document.getElementById("hudManifold").textContent = "0 " + tr("hud_open_edges");
+    document.getElementById("hudBridges").textContent = tr("hud_bridges") + ": 0";
+    return;
+  }
+  const d = lastPreviewData;
+  document.getElementById("hudDims").textContent = d.dims_mm[0] + " x " + d.dims_mm[1] + " x " + d.dims_mm[2] + " mm";
+  document.getElementById("hudGrams").textContent = "~" + d.grams + "g " + d.material + (d.colors > 1 ? " · " + d.colors + " " + tr("hud_colors") : "");
+  document.getElementById("hudShadow").textContent = tr("hud_wall") + ": " + d.wall_shadow_cm[0] + " x " + d.wall_shadow_cm[1] + " cm";
+  document.getElementById("hudManifold").textContent = d.open_edges + " " + tr("hud_open_edges") + " · " + d.tris.toLocaleString() + " " + tr("hud_tris");
+  document.getElementById("hudBridges").textContent = tr("hud_bridges") + ": " + (d.bridges || 0);
+}
+function applyLang(lc){
+  curLang = I18N[lc] ? lc : "en";
+  const d = I18N[curLang];
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const k = el.getAttribute("data-i18n");
+    const v = (d && d[k]) || (I18N.en && I18N.en[k]);
+    if (v) el.textContent = v;
+  });
+  updateHudLabels();
+  const btnT = document.getElementById("btnThemeAnam");
+  if (btnT) {
+    const curT = document.documentElement.getAttribute("data-theme") || "auto";
+    btnT.title = tr(curT === "dark" ? "theme_dark" : (curT === "light" ? "theme_light" : "theme_auto"));
+  }
+  if (!mesh3D) draw3D();
+}
 function hexToRgb(hex){ const h = (hex || "#EF4444").replace("#",""); const n = parseInt(h.slice(0,6),16) || 0xef4444; return [(n>>16)&255,(n>>8)&255,n&255]; }
 
 function drawBuiltinSilhouette(ctx, kind, W, H){
@@ -1673,7 +1813,7 @@ function draw3D(){
   ctx.clearRect(0, 0, w, h);
   if (!mesh3D || !mesh3D.parts || !mesh3D.parts.length) {
     ctx.fillStyle = "#64748b"; ctx.font = "600 12px system-ui"; ctx.textAlign = "center";
-    ctx.fillText("Ray-casting 3D geometry...", w / 2, h / 2);
+    ctx.fillText(tr("msg_raycasting"), w / 2, h / 2);
     return;
   }
   const b = mesh3D.bounds;
@@ -1765,11 +1905,8 @@ function onHostMessage(raw){
   if (!d) return;
   if (d.type === "preview_ready" && d.ok) {
     mesh3D = d;
-    document.getElementById("hudDims").textContent = d.dims_mm[0] + " x " + d.dims_mm[1] + " x " + d.dims_mm[2] + " mm";
-    document.getElementById("hudGrams").textContent = "~" + d.grams + "g " + d.material + (d.colors > 1 ? " · " + d.colors + " colors" : "");
-    document.getElementById("hudShadow").textContent = "Wall: " + d.wall_shadow_cm[0] + " x " + d.wall_shadow_cm[1] + " cm";
-    document.getElementById("hudManifold").textContent = d.open_edges + " Open Edges · " + d.tris.toLocaleString() + " tris";
-    document.getElementById("hudBridges").textContent = "Auto-Bridges: " + (d.bridges || 0);
+    lastPreviewData = d;
+    updateHudLabels();
     draw3D();
   } else if (d.type === "export_ready" && d.ok) {
     const bin = atob(d.b64); const bytes = new Uint8Array(bin.length);
@@ -1779,9 +1916,9 @@ function onHostMessage(raw){
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 4000);
     const m = d.meta || {};
-    showToast("Exported " + d.filename + " (" + (m.tris||0).toLocaleString() + " tris · " + (m.open_edges||0) + " open edges · " + d.elapsed_ms + " ms)", false);
+    showToast(tr("msg_exported") + " " + d.filename + " (" + (m.tris||0).toLocaleString() + " " + tr("hud_tris") + " · " + (m.open_edges||0) + " " + tr("hud_open_edges") + " · " + d.elapsed_ms + " ms)", false);
   } else if (d.type === "error") {
-    showToast("Error: " + d.message, true);
+    showToast(tr("msg_error") + ": " + d.message, true);
   }
 }
 if (window.orca && typeof window.orca.onMessage === "function") window.orca.onMessage(onHostMessage);
@@ -1849,7 +1986,7 @@ document.getElementById("btnUploadImg").onclick = () => document.getElementById(
 document.getElementById("inImgFile").onchange = e => {
   const f = e.target.files && e.target.files[0]; if (!f) return;
   const u = URL.createObjectURL(f); const im = new Image();
-  im.onload = () => { uploadedImg = im; URL.revokeObjectURL(u); schedulePreview(); showToast("Loaded shadow image: " + f.name, false); };
+  im.onload = () => { uploadedImg = im; URL.revokeObjectURL(u); schedulePreview(); showToast(tr("msg_loaded_img") + ": " + f.name, false); };
   im.src = u;
 };
 
@@ -1902,11 +2039,11 @@ schedulePreview();
     if (mode === "light" || mode === "dark") {
       document.documentElement.setAttribute("data-theme", mode);
       btn.textContent = mode === "dark" ? "☾" : "☀";
-      btn.title = "Theme: " + mode;
+      btn.title = tr(mode === "dark" ? "theme_dark" : "theme_light");
     } else {
       document.documentElement.removeAttribute("data-theme");
       btn.textContent = "◐";
-      btn.title = "Theme: Auto";
+      btn.title = tr("theme_auto");
     }
     try { localStorage.setItem("orca_anam_theme", mode || "auto"); } catch (_) {}
   };

@@ -1,16 +1,7 @@
 # Changelog
 
-## [1.1.0] - 2026-12-21
-- **Adaptive Auto Light/Dark Theme:** Added `@media (prefers-color-scheme: light)` styling to match OrcaSlicer's Light and Dark themes automatically.
-- **Zero-Popup Runtime Hardening:** Preloaded `copy`, `encodings.cp437`, and `xml.etree.ElementTree` at module startup for 0 runtime filesystem `open` audit hooks during `.3mf` generation.
-
-
-All notable changes to **Orca Anamorphic Shadow Studio** will be documented in this file.
-
-## [1.0.0] - 2026-12-14
-### Added
-- Initial release of **Orca Anamorphic Shadow Studio** (`87.5 KiB`, 100% offline, strictly Low-Risk).
-- **Wall-Mounted Shadow Frame** mode supporting TCG cards (`66×91 mm`), `10×15 cm` photos, `80×80 mm` emblems, and custom sizes with central `5 mm` LED arm and 1-Piece or 5-Piece Flat-Pack (`rectpack`) export.
-- **Tabletop Anamorphic Projector Box** mode supporting `5mm Clear LED`, `10mm COB`, and `Tea Light 38mm` cradles with keystone-compensated slides in **2-Color AMS Clear + Black** or **1-Color Stencil Cutout + Auto-Bridges**.
-- Live Split View combining **Wall Shadow Simulator** and **Interactive 3D Orbit Viewport**, 5 one-click presets, 6 built-in silhouettes, `PNG/JPG/SVG` upload, accented custom text, and 7 UI languages (`EN, PT, ES, DE, FR, ZH, JA`).
-- Watertight `.3MF` / `.STL` export verified with `0 open edges` across all automated tests.
+## v1.1.1 (2026-12-25)
+- **Nested-Hole Mask Geometry Fix & Sharper Projector Slides:** Preserved exact per-polygon outer-to-hole ownership from `contourpy` so nested line-art shapes with interior holes (such as hollow hearts, puzzle pieces, rings, or letters like O/A/B) inside the slide border are never swallowed, and increased projector slide resolution to `160×120` for crisper fine-line projections.
+- **Complete 7-Language UI Localization:** Translated every preset chip, dropdown option, parameter label, tooltip, live HUD pill, and toast notification across English, Portuguese, Spanish, German, French, Chinese, and Japanese.
+- **Printer-Preserving `.3MF` Export:** Removed embedded `Metadata/project_settings.config` from exported `.3MF` files so your active OrcaSlicer printer, filament, and process profiles remain untouched.
+- **Wheel-Only Dependencies:** Replaced `rectpack` with a built-in MaxRects-BSSF 2D bin-packing engine and pinned `manifold3d<4` for faster, compilation-free installation across Windows, macOS, and Linux.
